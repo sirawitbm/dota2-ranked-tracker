@@ -83,7 +83,7 @@ The widget shows a picture of your medal, taken from Dota's screen each time you
 - OCR runtime/model failures show an error and are recorded in `events.log`, separately from an ordinary unreadable number. Repeated identical automatic errors don't keep sending notifications.
 - The widget hides itself from screenshots, so it can sit right on top of the number.
 - Changed your resolution? Right-click → **Set MMR + medal screen areas…**.
-- No game memory, no Steam login, nothing sent anywhere. Your log is in `%APPDATA%\DotaRankTracker\settings.json`, with a copy each day in the `backups` folder next to it (the last 7 days). `events.log` there notes each game start/end and when the widget hides or shows.
+- Ranked-only automation checks the lobby type from Dota. If missing, it asks OpenDota for the match ID for up to 20 minutes. Events and unconfirmed matches skip automatic capture. Manual capture is always available. Your log is in `%APPDATA%\DotaRankTracker\settings.json`, with a copy each day in the `backups` folder next to it (the last 7 days). `events.log` there notes each game start/end and when the widget hides or shows.
 - Game start and end come from Dota's own Game State Integration, sent only to your PC (127.0.0.1).
 
 The text reader is [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)'s tiny recognition model (Apache-2.0), in the ONNX version from [RapidOCR](https://github.com/RapidAI/RapidOCR), run with onnxruntime. It got 1,000 out of 1,000 test numbers right in Dota's own font, at about 2 ms each.
@@ -99,3 +99,9 @@ python test_rank_overlay.py
 If your Start menu shortcut points to a copy installed elsewhere, quit the tracker and replace that installed exe with the newly built one too; rebuilding the project alone doesn't update it.
 
 Pushing a version tag such as `v0.4.3` runs the tests, builds the Windows exe on GitHub Actions, and attaches it to the release.
+
+## OBS and updates
+
+While the tracker is running, choose **Copy OBS widget URL** in the tray menu and paste it into an OBS Browser Source. The transparent widget at `http://127.0.0.1:3132/obs` reads local captures and refreshes every five seconds. It shows today's and all-time wins, losses and MMR changes, the last hero and the last five results. The day starts at 6 am local time.
+
+Windows release builds check the project's public GitHub Releases at startup and every four hours. Use **Check for updates…** for an immediate check. The tracker verifies the GitHub asset digest before installing and restarting. Installed copies use Setup and standalone copies replace their executable in place.

@@ -4,6 +4,7 @@ screen (PaddleOCR's text model); it is also read by itself whenever your Profile
 Every MMR change is one game. Ctrl+Shift+R hides and shows the widget (letters changeable); click it
 for the history, where you fix a misread or mark where a session started."""
 
+import html
 import ctypes
 import json
 import os
@@ -15,6 +16,8 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+
+from tracker_update import Updates, apply_update
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -419,6 +422,27 @@ PICKS_DONE = {"DOTA_GAMERULES_STATE_STRATEGY_TIME", "DOTA_GAMERULES_STATE_TEAM_S
               "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}
 
 
+def ranked_lobby(value):
+    """Ranked matchmaking is lobby 7. Missing lobby metadata remains unknown."""
+    if type(value) is int or (isinstance(value, str) and value.isdecimal()):
+        return int(value) == 7
+    return None
+
+
+def lookup_ranked(match):
+    import urllib.request
+    try:
+        request = urllib.request.Request(f"https://api.opendota.com/api/matches/{match}",
+                                         headers={"User-Agent": f"DotaRankTracker/{VERSION}"})
+        with urllib.request.urlopen(request, timeout=6) as response:
+            row = json.load(response)
+        if isinstance(row, dict) and str(row.get("match_id")) == match:
+            return ranked_lobby(row.get("lobby_type"))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 class GameWatcher:
     """Feed it every GSI message; it says ("started", hero) once picks are done and
     ("ended", hero) when the Ancient falls - once per match, only for games you play."""
@@ -586,6 +610,34 @@ def setup_gsi(token):
     return None
 
 
+def obs_page(log, now_ms):
+    matches = games(log)
+    last = matches[-1] if matches else None
+    hero = next((e.get("hero") for e in reversed(log) if last and e["t"] == last[0]), None)
+    name = html.escape(hero_name(hero)) if hero else ("Unknown hero" if last else "No games yet")
+    rating = log[-1]["mmr"] if log else "—"
+    def change(n):
+        color = "win" if n > 0 else "loss" if n < 0 else ""
+        return f'<b class="{color}">{n:+d}</b>'
+    rows = []
+    for label, since in (("Today", period_start(0, now_ms)), ("All time", 0)):
+        wins, losses, delta = summary(log, since)
+        rows.append(f'<div class="score">{label}<b class="win">{wins} W</b>'
+                    f'<b class="loss">{losses} L</b>{change(delta)}</div>')
+    recent = "".join(f'<b class="tile {"win" if d > 0 else "loss"}">{"W" if d > 0 else "L"}</b>'
+                     for _, _, d in reversed(matches[-5:]))
+    return ("""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="5">
+<title>Dota Rank Tracker</title><style>
+*{box-sizing:border-box}body{margin:0;color:#e8ebee;font:15px "Segoe UI",sans-serif}
+main{width:350px;max-width:100vw;background:#101319;border:1px solid #39414b;border-radius:12px;
+padding:12px;display:grid;grid-template-columns:74px 1fr;gap:12px;align-items:center}
+aside{text-align:center;border-right:1px solid #37404a;font-weight:bold;font-size:20px}
+small{display:block;color:#aab0bb;font-size:12px}.score{display:grid;grid-template-columns:1fr auto auto auto;gap:8px}
+.win{color:#75d996}.loss{color:#fa8887}.tile{display:inline-block;padding:2px 6px;border:1px solid;border-radius:4px;
+margin:5px 4px 5px 0}</style>""" + f'<main><aside>{rating}<small>MMR</small></aside><section>'
+            + "".join(rows) + f'<div>{recent}</div>{name} {change(last[2]) + " MMR" if last else ""}</section></main>')
+
+
 class GameFeed(QObject):
     """Listens for Dota's messages on 127.0.0.1 and hands them to the UI thread."""
     message = Signal(object)
@@ -594,6 +646,18 @@ class GameFeed(QObject):
         feed = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/obs" or self.headers.get("Host") not in (f"127.0.0.1:{GSI_PORT}", f"localhost:{GSI_PORT}"):
+                    self.send_error(404)
+                    return
+                page = obs_page(feed.obs_log, int(time.time() * 1000)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+
             def do_POST(self):
                 try:
                     data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -1238,6 +1302,11 @@ class App:
         self.watcher, self.last_game, self.auto_hidden = GameWatcher(), None, False
         self.portraits = Portraits()
         self.portraits.ready.connect(lambda: self.history and self.history.refresh())
+        self.current_match = None
+        self.match_ranked = None
+        self.rank_check = None
+        self.rank_result = None
+        self.passive_capture = False
         self.after_timer = QTimer(timeout=self.try_after_game)
 
         self.menu = rounded_menu()
@@ -1258,11 +1327,28 @@ class App:
         self.auto_act = QAction("After each game: go to History + capture", self.menu, checkable=True,
                                 triggered=self.set_auto)
         self.menu.addAction(self.auto_act)
+        self.ranked_act = QAction("Only capture ranked matches automatically", self.menu,
+                                  checkable=True, triggered=self.set_ranked)
+        self.ranked_act.setChecked(self.settings.get("ranked_only", True))
+        self.menu.addAction(self.ranked_act)
+        self.menu.addAction("Copy OBS widget URL", lambda: self.qt.clipboard().setText(f"http://127.0.0.1:{GSI_PORT}/obs"))
         self.autostart_act = QAction("Start with Windows", self.menu, checkable=True,
                                      triggered=lambda on: starts_with_windows(on))
         if getattr(sys, "frozen", False):  # only the exe can start itself
             self.menu.addAction(self.autostart_act)
         self.menu.addSeparator()
+        if getattr(sys, "frozen", False):
+            self.updates = Updates()
+            self.updates.finished.connect(self.update_checked, Qt.QueuedConnection)
+            self.update_busy = self.update_requested = False
+            self.update_ready = None
+            self.update_act = self.menu.addAction("Check for updates…", lambda: self.check_updates(True))
+            self.update_timer = QTimer(timeout=self.check_updates)
+            self.update_timer.start(4 * 60 * 60 * 1000)
+            if (DATA_DIR / "updates" / "last-error.txt").exists():
+                QTimer.singleShot(3000, lambda: self.tray.showMessage(
+                    "Update incomplete", "Your previous version is running. Use Check for updates to retry."))
+            QTimer.singleShot(8000, self.check_updates)
         self.menu.addAction(QAction("Quit", self.menu, triggered=self.quit))
         self.menu.aboutToShow.connect(self.update_menu)
         self.tray = QSystemTrayIcon(self.icon(), qt)
@@ -1298,6 +1384,7 @@ class App:
         problem = setup_gsi(token) if os.name == "nt" else None
         try:
             self.feed = GameFeed()
+            self.feed.obs_log = tuple(dict(entry) for entry in self.mmr_log())
             self.feed.message.connect(self.on_game)
             self.feed.start(token)
         except OSError:
@@ -1306,8 +1393,21 @@ class App:
             self.tray.showMessage("Dota Rank Tracker", problem)
 
     def on_game(self, data):
+        game = data.get("map") or {}
+        match = str(game.get("matchid") or "")
+        if match.isdecimal() and match != "0" and (data.get("player") or {}).get("team_name") in ("radiant", "dire"):
+            if match != self.current_match and match not in self.watcher.matches:
+                if self.current_match is not None:
+                    self.after_timer.stop()
+                self.current_match = match
+                self.match_ranked = None
+                self.last_game = None
+                self.passive_capture = False
+            ranked = ranked_lobby(game.get("lobby_type"))
+            if match == self.current_match and ranked is not None:
+                self.match_ranked = ranked
         event = self.watcher.feed(data)
-        if not event:
+        if not event or self.current_match != match:
             return
         kind, hero = event
         note(f"game {kind} ({hero}), widget {'shown' if self.overlay.isVisible() else 'hidden'}")
@@ -1317,7 +1417,7 @@ class App:
                 self.auto_hidden = True
         else:
             self.last_game = {"hero": hero, "t": int(time.time() * 1000)}
-            QTimer.singleShot(AFTER_GAME_S * 1000, self.after_game)
+            QTimer.singleShot(AFTER_GAME_S * 1000, lambda: self.current_match == match and self.after_game())
 
     def after_game(self):
         """A few seconds after the Ancient falls: widget back (always: Ctrl+ability keys in a match
@@ -1331,12 +1431,34 @@ class App:
             self.settings["hidden"] = False
             save_settings(self.settings)
         note(f"after game: widget {'shown' if self.overlay.isVisible() else 'hidden'}")
-        if self.settings.get("auto_after_game", True):
+        if self.settings.get("ranked_only", True) or self.settings.get("auto_after_game", True):
+            self.next_lookup = 0
             self.after_until = time.time() + 20 * 60  # the post-game screen can stay up a while
             self.after_timer.start(2000)
             self.try_after_game()
 
     def try_after_game(self):
+        if self.settings.get("ranked_only", True):
+            if time.time() > self.after_until or not self.current_match:
+                return self.after_timer.stop()
+            if self.rank_check and not self.rank_check.is_alive():
+                match, result = self.rank_result
+                if match == self.current_match and self.match_ranked is None:
+                    self.match_ranked = result
+                self.rank_check = None
+            if self.match_ranked is None:
+                if not self.rank_check and time.time() >= self.next_lookup:
+                    match = self.current_match
+                    def lookup():
+                        self.rank_result = (match, lookup_ranked(match))
+                    self.next_lookup = time.time() + 30
+                    self.rank_check = threading.Thread(target=lookup, daemon=True)
+                    self.rank_check.start()
+                return
+            if not self.match_ranked:
+                self.last_game = None
+                return self.after_timer.stop()
+            self.passive_capture = True
         if not self.settings.get("auto_after_game", True):
             return self.after_timer.stop()
         clicks, log = self.settings.get("history_clicks"), self.mmr_log()
@@ -1347,6 +1469,12 @@ class App:
             self.after_timer.stop()
             note("going to History")
             self.go_history(clicks, CLICK_GAP)
+
+    def set_ranked(self, on):
+        self.settings["ranked_only"] = on
+        if on and self.match_ranked is not True:
+            self.passive_capture = False
+        save_settings(self.settings)
 
     def set_auto(self, on):
         self.settings["auto_after_game"] = on
@@ -1427,6 +1555,8 @@ class App:
 
     def set_log(self, log):
         self.settings["mmr"] = sorted(log, key=lambda e: e["t"])
+        if hasattr(self, "feed"):
+            self.feed.obs_log = tuple(dict(entry) for entry in self.mmr_log())
         self._changed()
 
     def save_mmr(self, value):
@@ -1435,11 +1565,14 @@ class App:
         if game and game["hero"] and (len(log) < 2 or log[-2]["t"] < game["t"]):  # ended since the last capture
             log[-1] = dict(log[-1], hero=game["hero"])
         self.set_log(log)
+        self.passive_capture = False
 
     def auto_read(self):
         """While Dota is in front, OCR the MMR box once it holds still (a menu page, not the moving
         game world). Successful reads are cached; failures retry after a cooldown."""
         area = self.settings.get("mmr_area")
+        if self.settings.get("ranked_only", True) and not self.passive_capture:
+            return
         if (not area or not self.mmr_log() or self.reading or self.asking
                 or time.monotonic() < self.read_retry_at or not dota_in_front()):
             return
@@ -1467,6 +1600,8 @@ class App:
     def on_read(self, value, medal_img, mode):
         if mode == "auto":
             self.reading = False
+            if self.settings.get("ranked_only", True) and not self.passive_capture:
+                return
         manual = mode == "manual"
         log = self.mmr_log()
         good = believable(log, value, manual)
@@ -1645,6 +1780,46 @@ class App:
         dark_title_bar(int(self.history.winId()))
         self.history.raise_()
         self.history.activateWindow()
+
+    def check_updates(self, requested=False):
+        failure = DATA_DIR / "updates" / "last-error.txt"
+        if failure.exists():
+            if not requested:
+                return
+            failure.unlink(missing_ok=True)
+        self.update_requested |= requested
+        if self.update_busy or self.update_ready:
+            return
+        self.update_busy = True
+        self.update_act.setText("Checking for updates…")
+        self.updates.check(VERSION, DATA_DIR / "updates")
+
+    def update_checked(self, result, error):
+        self.update_busy = False
+        self.update_act.setText("Check for updates…")
+        if error:
+            note(f"Update check failed: {error}")
+        if result:
+            self.update_ready = result
+            self.update_act.setText("Update downloaded")
+            self.install_when_idle()
+        elif self.update_requested:
+            self.tray.showMessage("Dota Rank Tracker", error or f"Version {VERSION} is up to date.")
+        self.update_requested = False
+
+    def install_when_idle(self):
+        if dota_in_front() or self.recording is not None or self.asking or self.after_timer.isActive():
+            QTimer.singleShot(15000, self.install_when_idle)
+            return
+        package, setup = self.update_ready
+        try:
+            apply_update(package, setup, DATA_DIR / "updates")
+        except OSError as error:
+            self.update_ready = None
+            self.update_act.setText("Check for updates…")
+            self.tray.showMessage("Update failed", str(error))
+            return
+        self.quit()
 
     def quit(self):
         self.tray.hide()

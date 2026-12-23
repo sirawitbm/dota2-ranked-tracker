@@ -25,6 +25,8 @@ Source: "..\dist\DotaRankTracker.exe"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\DotaRankTracker.exe"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\DotaRankTracker.exe"; Tasks: desktopicon
+[Registry]
+Root: HKCU; Subkey: "Software\Dota2RankedTracker"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 [Run]
 Filename: "{app}\DotaRankTracker.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 [Code]
