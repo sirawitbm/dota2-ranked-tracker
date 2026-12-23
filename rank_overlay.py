@@ -18,8 +18,8 @@ from pathlib import Path
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage,
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QKeySequence, QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QDialog, QFrame, QGridLayout,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QStyleFactory,
@@ -164,19 +164,41 @@ def note(text):
         pass
 
 
-def hotkey_letters(settings):
-    """{setting: letter} with the defaults filled in."""
-    return {name: settings.get("keys", {}).get(name, default) for name, _, default in HOTKEYS.values()}
+def hotkeys(settings):
+    result = {}
+    for name, _, default in HOTKEYS.values():
+        stored = settings.get("keys", {}).get(name, default)
+        if isinstance(stored, dict) and isinstance(stored.get("vk"), int) and 0 < stored["vk"] < 255 and isinstance(stored.get("mods"), int) and 0 <= stored["mods"] <= 15 and stored.get("label"):
+            result[name] = stored
+        else:
+            letter = stored.upper() if isinstance(stored, str) and re.fullmatch("[a-zA-Z0-9]", stored) else default
+            result[name] = {"mods": 6, "vk": ord(letter), "label": "Ctrl+Shift+" + letter}
+    return result
 
 
 def hotkey_problem(keys):
-    """Why a set of hotkey letters can't be used, or None."""
-    letters = list(keys.values())
-    if any(len(k) != 1 or not k.isalnum() or not k.isascii() for k in letters):
-        return "Each hotkey needs one letter or digit."
-    if len(set(letters)) != len(letters):
-        return "Each action needs its own letter."
-    return None
+    if len({(k["mods"], k["vk"]) for k in keys.values()}) != len(keys):
+        return "Each action needs its own shortcut."
+
+
+class ShortcutField(QLineEdit):
+    def __init__(self, binding):
+        super().__init__(binding["label"])
+        self.binding = binding
+        self.setReadOnly(True)
+
+    def event(self, event):
+        if event.type() == QEvent.KeyPress:
+            vk = event.nativeVirtualKey()
+            if 0 < vk < 255 and vk not in (16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165):
+                mods = event.modifiers()
+                mask = sum(bit for flag, bit in ((Qt.ControlModifier, 2), (Qt.ShiftModifier, 4),
+                           (Qt.AltModifier, 1), (Qt.MetaModifier, 8)) if mods & flag)
+                label = QKeySequence(event.keyCombination()).toString(QKeySequence.NativeText)
+                self.binding = {"mods": mask, "vk": vk, "label": label or f"VK {vk}"}
+                self.setText(self.binding["label"])
+            return True
+        return super().event(event)
 
 
 def add_log(log, mmr, now_ms):
@@ -207,17 +229,8 @@ def period_start(days, now_ms):
     return int(time.mktime((t.tm_year, t.tm_mon, day, DAY_STARTS, 0, 0, 0, 0, -1)) * 1000)
 
 
-def covers(log, days, now_ms):
-    """The log reaches back far enough to measure this period (Today and All always do)."""
-    return not days or bool(log) and log[0]["t"] <= period_start(days, now_ms)
-
-
 def period_box(log, days, now_ms):
-    """What the period card shows: (look, big text, small text). A period your log doesn't reach
-    back to yet is "—" rather than a number that's really a shorter period."""
-    if not covers(log, days, now_ms):
-        so_far = -(-(now_ms - log[0]["t"]) // 86_400_000) if log else 0  # whole days, rounded up
-        return "empty", "—", f"{so_far} day{'s' * (so_far != 1)} so far" if log else "no data"
+    """Summarize every available game inside the selected window."""
     w, l, total = summary(log, period_start(days, now_ms))
     if not w + l:
         return "empty", "—", "no games"
@@ -358,21 +371,21 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def starts_with_windows(on=None):
     """Read (on=None) or set the "start with Windows" entry for this exe."""
     import winreg
-    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE)
-    with key:
-        if on is None:
-            try:
+    if on is None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
                 return winreg.QueryValueEx(key, "DotaRankTracker")[0] == f'"{sys.executable}"'
-            except OSError:
-                return False
+        except OSError:
+            return False
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if on:
             winreg.SetValueEx(key, "DotaRankTracker", 0, winreg.REG_SZ, f'"{sys.executable}"')
         else:
             try:
                 winreg.DeleteValue(key, "DotaRankTracker")
-            except OSError:
+            except FileNotFoundError:
                 pass
-        return on
+    return on
 
 
 # --- Dota's game-state feed (Game State Integration) ---------------------------
@@ -860,7 +873,7 @@ class Overlay(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#1d222b"))
             p.drawEllipse(QRectF(14, 10, 52, 52))
-        text, color = self.note or ((f"{log[-1]['mmr']:,}", TEXT) if log else ("Ctrl+Shift+E", DIM))
+        text, color = self.note or ((f"{log[-1]['mmr']:,}", TEXT) if log else (hotkeys(self.app.settings)["capture"]["label"], DIM))
         if self.note and self.note[1] == GOLD:  # just captured: the number itself, in gold
             text = f"{log[-1]['mmr']:,}" if log else text
         p.setFont(self._font(10 if log and text[0].isdigit() else 8, QFont.Bold))
@@ -1067,18 +1080,13 @@ class History(QWidget):
         self.button.setText("End session" if start else "Start session")
         now = int(time.time() * 1000)
         days = self.app.settings.get("period")
-        if not covers(log, days, now):  # remembered a period the log doesn't reach (yet): show all
-            days = None
         for b in self.periods.buttons():
-            d = b.property("days")
-            b.setEnabled(covers(log, d, now))
-            b.setChecked(d == days)
-            b.setToolTip("" if b.isEnabled() else f"Only {period_box(log, d, now)[2]} of data")
+            b.setChecked(b.property("days") == days)
         since = period_start(days, now)
         look, big, small = period_box(log, days, now)
         self.card.setStyleSheet(TILE_LOOK[look])  # like the widget's W/L boxes: tinted up or down
         color = {"up": WIN, "down": LOSS, "flat": TEXT, "empty": DIM}[look].name()
-        start_text = f"since {when(since)}" if days is not None else (
+        start_text = f"since {when(max(since, log[0]["t"]) if log else since)}" if days is not None else (
             f"since your first capture, {when(log[0]['t'])}" if log else "")
         self.card.setText(f"<div style='color:{color}; font-size:22pt; font-weight:700'>{big}</div>"
                           f"<div style='color:#e6e8eb; font-size:9pt'>{small}</div>"
@@ -1165,7 +1173,7 @@ class History(QWidget):
 
 
 class HotkeyDialog(QDialog):
-    """Pick the letter for each Ctrl+Shift hotkey."""
+    """Record one global keyboard shortcut per action."""
 
     def __init__(self, app):
         super().__init__(None, Qt.WindowStaysOnTopHint)
@@ -1173,15 +1181,12 @@ class HotkeyDialog(QDialog):
         self.setObjectName("history")  # same dark look as the history window
         self.setWindowTitle("Hotkeys")
         self.setWindowIcon(app_icon())
-        keys = hotkey_letters(app.settings)
+        keys = hotkeys(app.settings)
         grid, self.edits = QGridLayout(), {}
         for row, (name, label, _) in enumerate(HOTKEYS.values()):
-            edit = QLineEdit(keys[name], maxLength=1, alignment=Qt.AlignCenter)
-            edit.setFixedWidth(44)
-            edit.textEdited.connect(lambda text, e=edit: e.setText(text.upper()))
+            edit = ShortcutField(keys[name])
             grid.addWidget(QLabel(label), row, 0)
-            grid.addWidget(QLabel("Ctrl+Shift+", objectName="dim"), row, 1)
-            grid.addWidget(edit, row, 2)
+            grid.addWidget(edit, row, 1)
             self.edits[name] = edit
         self.error = QLabel(objectName="dim", wordWrap=True)
         save = QPushButton("Save", clicked=self.save)
@@ -1193,13 +1198,14 @@ class HotkeyDialog(QDialog):
         dark_title_bar(int(self.winId()))
 
     def save(self):
-        keys = {name: e.text().strip().upper() for name, e in self.edits.items()}
+        keys = {name: e.binding for name, e in self.edits.items()}
         problem = hotkey_problem(keys)
         taken = [] if problem else self.app.register_hotkeys(keys)
         if problem or taken:
-            if taken:  # put the old ones back
-                self.app.register_hotkeys(hotkey_letters(self.app.settings))
-            self.error.setText(f"<span style='color:#e0533f'>{problem or 'Ctrl+Shift+' + '/'.join(taken) + ' is used by another app. Pick another letter.'}</span>")
+            if taken and os.name == "nt":
+                for hid in HOTKEYS:
+                    U.UnregisterHotKey(int(self.app.overlay.winId()), hid)
+            self.error.setText(f"<span style='color:#e0533f'>{problem or ', '.join(taken) + ' is unavailable. Try another shortcut.'}</span>")
             return
         self.app.settings["keys"] = keys
         save_settings(self.app.settings)
@@ -1269,10 +1275,10 @@ class App:
         self.overlay.show()
         hwnd = int(self.overlay.winId())
         hide_from_capture(hwnd)
-        taken = self.register_hotkeys(hotkey_letters(self.settings))
+        taken = self.register_hotkeys(hotkeys(self.settings))
         if taken:
-            self.tray.showMessage("Dota Rank Tracker", f"Ctrl+Shift+{'/'.join(taken)} is used by another app. "
-                                  "Right-click the widget → Hotkeys… to pick other letters.")
+            self.tray.showMessage("Dota Rank Tracker", f"{', '.join(taken)} is used by another app. "
+                                  "Right-click the widget → Hotkeys… to choose another shortcut.")
         if self.settings.get("hidden"):
             self.overlay.hide()
         self.update_menu()
@@ -1364,28 +1370,36 @@ class App:
 
 
     def update_menu(self):
-        keys = hotkey_letters(self.settings)
-        self.toggle_act.setText(f"{'Hide' if self.overlay.isVisible() else 'Show'} widget\tCtrl+Shift+{keys['hide']}")
-        self.capture_act.setText(f"Capture MMR\tCtrl+Shift+{keys['capture']}")
-        self.go_act.setText(f"Go to History + capture\tCtrl+Shift+{keys['history']}")
+        keys = {name: binding["label"] for name, binding in hotkeys(self.settings).items()}
+        self.overlay.setToolTip(f"Click: history · Drag: move · Capture: {keys['capture']} · Go to History: {keys['history']} · Hide: {keys['hide']}")
+        self.toggle_act.setText(f"{'Hide' if self.overlay.isVisible() else 'Show'} widget\t{keys['hide']}")
+        self.capture_act.setText(f"Capture MMR\t{keys['capture']}")
+        self.go_act.setText(f"Go to History + capture\t{keys['history']}")
         self.session_act.setText("End session" if self.session_start() else "Start session")
         self.auto_act.setChecked(self.settings.get("auto_after_game", True))
         if getattr(sys, "frozen", False):
             self.autostart_act.setChecked(starts_with_windows())
 
     def register_hotkeys(self, keys):
-        """(Re)claim Ctrl+Shift+<letter> for each action; returns the letters another app holds."""
+        """Register each shortcut and return labels for unavailable combinations."""
         if os.name != "nt":
             return []
         hwnd, taken = int(self.overlay.winId()), []
-        for hid, (name, _, _) in HOTKEYS.items():
+        for hid in HOTKEYS:
             U.UnregisterHotKey(hwnd, hid)
-            if not U.RegisterHotKey(hwnd, hid, 0x0002 | 0x0004 | 0x4000, ord(keys[name].upper())):
-                taken.append(keys[name].upper())
+        for hid, (name, _, _) in HOTKEYS.items():
+            if not U.RegisterHotKey(hwnd, hid, 0x4000 | keys[name]["mods"], keys[name]["vk"]):
+                taken.append(keys[name]["label"])
         return taken
 
     def edit_hotkeys(self):
-        HotkeyDialog(self).exec()
+        if os.name == "nt":
+            for hid in HOTKEYS:
+                U.UnregisterHotKey(int(self.overlay.winId()), hid)
+        try:
+            HotkeyDialog(self).exec()
+        finally:
+            self.register_hotkeys(hotkeys(self.settings))
 
     def icon(self):
         return QIcon(self.medal) if self.medal else app_icon()
@@ -1582,7 +1596,7 @@ class App:
         self.overlay.note = ("recording clicks", WIN)
         self.overlay.update()
         self.tray.showMessage("Recording your way to History", "In Dota, click the Dota logo (top left), then your "
-                              "profile, then History. Then press Ctrl+Shift+D to save.")
+                              f"profile, then History. Then press {hotkeys(self.settings)['history']['label']} to save.")
 
     def record_click(self):
         down = bool(U.GetAsyncKeyState(0x01) & 0x8000)  # left mouse button

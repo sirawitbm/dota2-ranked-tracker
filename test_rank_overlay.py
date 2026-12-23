@@ -31,20 +31,17 @@ assert period_start(1, now) == period_start(0, now) and period_start(None, now) 
 assert summary(log, period_start(None, now)) == summary(log, 0)
 # a period the log doesn't reach back to shows "—" (not a number that's really a shorter period),
 # and so does one with no games in it
-from rank_overlay import covers, period_box  # noqa: E402
+from rank_overlay import period_box  # noqa: E402
 D = 86_400_000
 six = [{"t": now - 6 * D + 3_600_000, "mmr": 5400}, {"t": now - 2 * D, "mmr": 5430}, {"t": now - 3_600_000, "mmr": 5405}]
-# only periods the log covers can be picked; Today and All always can
-assert [covers(six, d, now) for d in (0, 3, 7, 30, None)] == [True, True, False, False, True]
-assert covers([], 0, now) and covers([], None, now) and not covers([], 7, now)
-assert period_box(six, 30, now) == ("empty", "—", "6 days so far")
-assert period_box(six, 7, now) == ("empty", "—", "6 days so far")
+assert period_box(six, 30, now) == period_box(six, None, now)
+assert period_box(six, 7, now) == period_box(six, None, now)
 assert period_box(six, 3, now) == ("up", "+5", "1–1 · 50% wins · 2 games")
 assert period_box(six, None, now) == ("up", "+5", "1–1 · 50% wins · 2 games")
 assert period_box(six, 0, now) == ("down", "-25", "0–1 · 0% wins · 1 game")
 assert period_box(six[:2], 0, now) == ("empty", "—", "no games")
-assert period_box([], 7, now) == ("empty", "—", "no data") and period_box([], None, now) == ("empty", "—", "no games")
-assert period_box([{"t": now - 3_600_000, "mmr": 1}], 7, now)[2] == "1 day so far"
+assert period_box([], 7, now) == ("empty", "—", "no games") and period_box([], None, now) == ("empty", "—", "no games")
+assert period_box([{"t": now - 3_600_000, "mmr": 1}], 7, now)[2] == "no games"
 
 # Daily totals use the game's capture time, not the baseline or calendar midnight.
 daily_log = [{"t": at(5, 5, 59), "mmr": 5400}, {"t": at(5, 6), "mmr": 5425},
@@ -285,11 +282,11 @@ with patch.object(ro, "QTimer") as timers, patch.object(ro.threading, "Thread") 
     app.set_medal.assert_not_called()
     app.save_mmr.assert_not_called()
 
-# hotkeys: one letter or digit each, all different
-assert ro.hotkey_letters({}) == {"hide": "R", "capture": "E", "history": "D"}
-assert ro.hotkey_letters({"keys": {"history": "A"}})["history"] == "A"
-assert ro.hotkey_problem({"hide": "R", "capture": "E", "history": "A"}) is None
-assert ro.hotkey_problem({"hide": "R", "capture": "R", "history": "A"}) and ro.hotkey_problem({"hide": "", "capture": "E", "history": "A"})
+# Existing letter settings and new modifier combinations.
+keys = ro.hotkeys({"keys": {"history": "A", "capture": {"mods": 1, "vk": 119, "label": "Alt+F8"}}})
+assert keys["history"] == {"mods": 6, "vk": 65, "label": "Ctrl+Shift+A"}
+assert keys["capture"]["vk"] == 119 and not ro.hotkey_problem(keys)
+assert ro.hotkey_problem(dict(keys, hide=keys["capture"]))
 
 # daily backups: one copy a day, the last 7 kept
 import tempfile  # noqa: E402
@@ -323,6 +320,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
 # Verify the actual History tables, including period changes and edited/deleted captures, offscreen.
 with patch.dict(ro.os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
     qt = ro.QApplication.instance() or ro.QApplication([])
+from PySide6.QtGui import QKeyEvent
+field = ro.ShortcutField(keys["capture"])
+event = QKeyEvent(ro.QEvent.KeyPress, ro.Qt.Key_F9, ro.Qt.AltModifier, 0, 0x78, 0)
+qt.sendEvent(field, event)
+assert field.binding["vk"] == 0x78 and field.binding["mods"] == 1 and "F9" in field.text()
 qt.setStyleSheet(ro.STYLE)
 app = capture_app(daily_log)
 app.medal = None
