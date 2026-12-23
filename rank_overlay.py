@@ -4,6 +4,7 @@ screen (PaddleOCR's text model); it is also read by itself whenever your Profile
 Every MMR change is one game. Ctrl+Shift+R hides and shows the widget (letters changeable); click it
 for the history, where you fix a misread or mark where a session started."""
 
+import html
 import ctypes
 import json
 import os
@@ -16,10 +17,12 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from tracker_update import Updates, apply_update
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage,
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QKeySequence, QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QDialog, QFrame, QGridLayout,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QStyleFactory,
@@ -164,19 +167,41 @@ def note(text):
         pass
 
 
-def hotkey_letters(settings):
-    """{setting: letter} with the defaults filled in."""
-    return {name: settings.get("keys", {}).get(name, default) for name, _, default in HOTKEYS.values()}
+def hotkeys(settings):
+    result = {}
+    for name, _, default in HOTKEYS.values():
+        stored = settings.get("keys", {}).get(name, default)
+        if isinstance(stored, dict) and isinstance(stored.get("vk"), int) and 0 < stored["vk"] < 255 and isinstance(stored.get("mods"), int) and 0 <= stored["mods"] <= 15 and stored.get("label"):
+            result[name] = stored
+        else:
+            letter = stored.upper() if isinstance(stored, str) and re.fullmatch("[a-zA-Z0-9]", stored) else default
+            result[name] = {"mods": 6, "vk": ord(letter), "label": "Ctrl+Shift+" + letter}
+    return result
 
 
 def hotkey_problem(keys):
-    """Why a set of hotkey letters can't be used, or None."""
-    letters = list(keys.values())
-    if any(len(k) != 1 or not k.isalnum() or not k.isascii() for k in letters):
-        return "Each hotkey needs one letter or digit."
-    if len(set(letters)) != len(letters):
-        return "Each action needs its own letter."
-    return None
+    if len({(k["mods"], k["vk"]) for k in keys.values()}) != len(keys):
+        return "Each action needs its own shortcut."
+
+
+class ShortcutField(QLineEdit):
+    def __init__(self, binding):
+        super().__init__(binding["label"])
+        self.binding = binding
+        self.setReadOnly(True)
+
+    def event(self, event):
+        if event.type() == QEvent.KeyPress:
+            vk = event.nativeVirtualKey()
+            if 0 < vk < 255 and vk not in (16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165):
+                mods = event.modifiers()
+                mask = sum(bit for flag, bit in ((Qt.ControlModifier, 2), (Qt.ShiftModifier, 4),
+                           (Qt.AltModifier, 1), (Qt.MetaModifier, 8)) if mods & flag)
+                label = QKeySequence(event.keyCombination()).toString(QKeySequence.NativeText)
+                self.binding = {"mods": mask, "vk": vk, "label": label or f"VK {vk}"}
+                self.setText(self.binding["label"])
+            return True
+        return super().event(event)
 
 
 def add_log(log, mmr, now_ms):
@@ -207,17 +232,8 @@ def period_start(days, now_ms):
     return int(time.mktime((t.tm_year, t.tm_mon, day, DAY_STARTS, 0, 0, 0, 0, -1)) * 1000)
 
 
-def covers(log, days, now_ms):
-    """The log reaches back far enough to measure this period (Today and All always do)."""
-    return not days or bool(log) and log[0]["t"] <= period_start(days, now_ms)
-
-
 def period_box(log, days, now_ms):
-    """What the period card shows: (look, big text, small text). A period your log doesn't reach
-    back to yet is "—" rather than a number that's really a shorter period."""
-    if not covers(log, days, now_ms):
-        so_far = -(-(now_ms - log[0]["t"]) // 86_400_000) if log else 0  # whole days, rounded up
-        return "empty", "—", f"{so_far} day{'s' * (so_far != 1)} so far" if log else "no data"
+    """Summarize every available game inside the selected window."""
     w, l, total = summary(log, period_start(days, now_ms))
     if not w + l:
         return "empty", "—", "no games"
@@ -358,21 +374,21 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def starts_with_windows(on=None):
     """Read (on=None) or set the "start with Windows" entry for this exe."""
     import winreg
-    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE)
-    with key:
-        if on is None:
-            try:
+    if on is None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
                 return winreg.QueryValueEx(key, "DotaRankTracker")[0] == f'"{sys.executable}"'
-            except OSError:
-                return False
+        except OSError:
+            return False
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if on:
             winreg.SetValueEx(key, "DotaRankTracker", 0, winreg.REG_SZ, f'"{sys.executable}"')
         else:
             try:
                 winreg.DeleteValue(key, "DotaRankTracker")
-            except OSError:
+            except FileNotFoundError:
                 pass
-        return on
+    return on
 
 
 # --- Dota's game-state feed (Game State Integration) ---------------------------
@@ -404,6 +420,27 @@ GSI_TEMPLATE = """"Dota Rank Tracker"
 PICKS_DONE = {"DOTA_GAMERULES_STATE_STRATEGY_TIME", "DOTA_GAMERULES_STATE_TEAM_SHOWCASE",
               "DOTA_GAMERULES_STATE_WAIT_FOR_MAP_TO_LOAD", "DOTA_GAMERULES_STATE_PRE_GAME",
               "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}
+
+
+def ranked_lobby(value):
+    """Ranked matchmaking is lobby 7. Missing lobby metadata remains unknown."""
+    if type(value) is int or (isinstance(value, str) and value.isdecimal()):
+        return int(value) == 7
+    return None
+
+
+def lookup_ranked(match):
+    import urllib.request
+    try:
+        request = urllib.request.Request(f"https://api.opendota.com/api/matches/{match}",
+                                         headers={"User-Agent": f"DotaRankTracker/{VERSION}"})
+        with urllib.request.urlopen(request, timeout=6) as response:
+            row = json.load(response)
+        if isinstance(row, dict) and str(row.get("match_id")) == match:
+            return ranked_lobby(row.get("lobby_type"))
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 class GameWatcher:
@@ -573,6 +610,34 @@ def setup_gsi(token):
     return None
 
 
+def obs_page(log, now_ms):
+    matches = games(log)
+    last = matches[-1] if matches else None
+    hero = next((e.get("hero") for e in reversed(log) if last and e["t"] == last[0]), None)
+    name = html.escape(hero_name(hero)) if hero else ("Unknown hero" if last else "No games yet")
+    rating = log[-1]["mmr"] if log else "—"
+    def change(n):
+        color = "win" if n > 0 else "loss" if n < 0 else ""
+        return f'<b class="{color}">{n:+d}</b>'
+    rows = []
+    for label, since in (("Today", period_start(0, now_ms)), ("All time", 0)):
+        wins, losses, delta = summary(log, since)
+        rows.append(f'<div class="score">{label}<b class="win">{wins} W</b>'
+                    f'<b class="loss">{losses} L</b>{change(delta)}</div>')
+    recent = "".join(f'<b class="tile {"win" if d > 0 else "loss"}">{"W" if d > 0 else "L"}</b>'
+                     for _, _, d in reversed(matches[-5:]))
+    return ("""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="5">
+<title>Dota Rank Tracker</title><style>
+*{box-sizing:border-box}body{margin:0;color:#e8ebee;font:15px "Segoe UI",sans-serif}
+main{width:350px;max-width:100vw;background:#101319;border:1px solid #39414b;border-radius:12px;
+padding:12px;display:grid;grid-template-columns:74px 1fr;gap:12px;align-items:center}
+aside{text-align:center;border-right:1px solid #37404a;font-weight:bold;font-size:20px}
+small{display:block;color:#aab0bb;font-size:12px}.score{display:grid;grid-template-columns:1fr auto auto auto;gap:8px}
+.win{color:#75d996}.loss{color:#fa8887}.tile{display:inline-block;padding:2px 6px;border:1px solid;border-radius:4px;
+margin:5px 4px 5px 0}</style>""" + f'<main><aside>{rating}<small>MMR</small></aside><section>'
+            + "".join(rows) + f'<div>{recent}</div>{name} {change(last[2]) + " MMR" if last else ""}</section></main>')
+
+
 class GameFeed(QObject):
     """Listens for Dota's messages on 127.0.0.1 and hands them to the UI thread."""
     message = Signal(object)
@@ -581,6 +646,18 @@ class GameFeed(QObject):
         feed = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/obs" or self.headers.get("Host") not in (f"127.0.0.1:{GSI_PORT}", f"localhost:{GSI_PORT}"):
+                    self.send_error(404)
+                    return
+                page = obs_page(feed.obs_log, int(time.time() * 1000)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+
             def do_POST(self):
                 try:
                     data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -860,7 +937,7 @@ class Overlay(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#1d222b"))
             p.drawEllipse(QRectF(14, 10, 52, 52))
-        text, color = self.note or ((f"{log[-1]['mmr']:,}", TEXT) if log else ("Ctrl+Shift+E", DIM))
+        text, color = self.note or ((f"{log[-1]['mmr']:,}", TEXT) if log else (hotkeys(self.app.settings)["capture"]["label"], DIM))
         if self.note and self.note[1] == GOLD:  # just captured: the number itself, in gold
             text = f"{log[-1]['mmr']:,}" if log else text
         p.setFont(self._font(10 if log and text[0].isdigit() else 8, QFont.Bold))
@@ -1067,18 +1144,13 @@ class History(QWidget):
         self.button.setText("End session" if start else "Start session")
         now = int(time.time() * 1000)
         days = self.app.settings.get("period")
-        if not covers(log, days, now):  # remembered a period the log doesn't reach (yet): show all
-            days = None
         for b in self.periods.buttons():
-            d = b.property("days")
-            b.setEnabled(covers(log, d, now))
-            b.setChecked(d == days)
-            b.setToolTip("" if b.isEnabled() else f"Only {period_box(log, d, now)[2]} of data")
+            b.setChecked(b.property("days") == days)
         since = period_start(days, now)
         look, big, small = period_box(log, days, now)
         self.card.setStyleSheet(TILE_LOOK[look])  # like the widget's W/L boxes: tinted up or down
         color = {"up": WIN, "down": LOSS, "flat": TEXT, "empty": DIM}[look].name()
-        start_text = f"since {when(since)}" if days is not None else (
+        start_text = f"since {when(max(since, log[0]["t"]) if log else since)}" if days is not None else (
             f"since your first capture, {when(log[0]['t'])}" if log else "")
         self.card.setText(f"<div style='color:{color}; font-size:22pt; font-weight:700'>{big}</div>"
                           f"<div style='color:#e6e8eb; font-size:9pt'>{small}</div>"
@@ -1165,7 +1237,7 @@ class History(QWidget):
 
 
 class HotkeyDialog(QDialog):
-    """Pick the letter for each Ctrl+Shift hotkey."""
+    """Record one global keyboard shortcut per action."""
 
     def __init__(self, app):
         super().__init__(None, Qt.WindowStaysOnTopHint)
@@ -1173,15 +1245,12 @@ class HotkeyDialog(QDialog):
         self.setObjectName("history")  # same dark look as the history window
         self.setWindowTitle("Hotkeys")
         self.setWindowIcon(app_icon())
-        keys = hotkey_letters(app.settings)
+        keys = hotkeys(app.settings)
         grid, self.edits = QGridLayout(), {}
         for row, (name, label, _) in enumerate(HOTKEYS.values()):
-            edit = QLineEdit(keys[name], maxLength=1, alignment=Qt.AlignCenter)
-            edit.setFixedWidth(44)
-            edit.textEdited.connect(lambda text, e=edit: e.setText(text.upper()))
+            edit = ShortcutField(keys[name])
             grid.addWidget(QLabel(label), row, 0)
-            grid.addWidget(QLabel("Ctrl+Shift+", objectName="dim"), row, 1)
-            grid.addWidget(edit, row, 2)
+            grid.addWidget(edit, row, 1)
             self.edits[name] = edit
         self.error = QLabel(objectName="dim", wordWrap=True)
         save = QPushButton("Save", clicked=self.save)
@@ -1193,13 +1262,14 @@ class HotkeyDialog(QDialog):
         dark_title_bar(int(self.winId()))
 
     def save(self):
-        keys = {name: e.text().strip().upper() for name, e in self.edits.items()}
+        keys = {name: e.binding for name, e in self.edits.items()}
         problem = hotkey_problem(keys)
         taken = [] if problem else self.app.register_hotkeys(keys)
         if problem or taken:
-            if taken:  # put the old ones back
-                self.app.register_hotkeys(hotkey_letters(self.app.settings))
-            self.error.setText(f"<span style='color:#e0533f'>{problem or 'Ctrl+Shift+' + '/'.join(taken) + ' is used by another app. Pick another letter.'}</span>")
+            if taken and os.name == "nt":
+                for hid in HOTKEYS:
+                    U.UnregisterHotKey(int(self.app.overlay.winId()), hid)
+            self.error.setText(f"<span style='color:#e0533f'>{problem or ', '.join(taken) + ' is unavailable. Try another shortcut.'}</span>")
             return
         self.app.settings["keys"] = keys
         save_settings(self.app.settings)
@@ -1232,6 +1302,11 @@ class App:
         self.watcher, self.last_game, self.auto_hidden = GameWatcher(), None, False
         self.portraits = Portraits()
         self.portraits.ready.connect(lambda: self.history and self.history.refresh())
+        self.current_match = None
+        self.match_ranked = None
+        self.rank_check = None
+        self.rank_result = None
+        self.passive_capture = False
         self.after_timer = QTimer(timeout=self.try_after_game)
 
         self.menu = rounded_menu()
@@ -1252,11 +1327,28 @@ class App:
         self.auto_act = QAction("After each game: go to History + capture", self.menu, checkable=True,
                                 triggered=self.set_auto)
         self.menu.addAction(self.auto_act)
+        self.ranked_act = QAction("Only capture ranked matches automatically", self.menu,
+                                  checkable=True, triggered=self.set_ranked)
+        self.ranked_act.setChecked(self.settings.get("ranked_only", True))
+        self.menu.addAction(self.ranked_act)
+        self.menu.addAction("Copy OBS widget URL", lambda: self.qt.clipboard().setText(f"http://127.0.0.1:{GSI_PORT}/obs"))
         self.autostart_act = QAction("Start with Windows", self.menu, checkable=True,
                                      triggered=lambda on: starts_with_windows(on))
         if getattr(sys, "frozen", False):  # only the exe can start itself
             self.menu.addAction(self.autostart_act)
         self.menu.addSeparator()
+        if getattr(sys, "frozen", False):
+            self.updates = Updates()
+            self.updates.finished.connect(self.update_checked, Qt.QueuedConnection)
+            self.update_busy = self.update_requested = False
+            self.update_ready = None
+            self.update_act = self.menu.addAction("Check for updates…", lambda: self.check_updates(True))
+            self.update_timer = QTimer(timeout=self.check_updates)
+            self.update_timer.start(4 * 60 * 60 * 1000)
+            if (DATA_DIR / "updates" / "last-error.txt").exists():
+                QTimer.singleShot(3000, lambda: self.tray.showMessage(
+                    "Update incomplete", "Your previous version is running. Use Check for updates to retry."))
+            QTimer.singleShot(8000, self.check_updates)
         self.menu.addAction(QAction("Quit", self.menu, triggered=self.quit))
         self.menu.aboutToShow.connect(self.update_menu)
         self.tray = QSystemTrayIcon(self.icon(), qt)
@@ -1269,10 +1361,10 @@ class App:
         self.overlay.show()
         hwnd = int(self.overlay.winId())
         hide_from_capture(hwnd)
-        taken = self.register_hotkeys(hotkey_letters(self.settings))
+        taken = self.register_hotkeys(hotkeys(self.settings))
         if taken:
-            self.tray.showMessage("Dota Rank Tracker", f"Ctrl+Shift+{'/'.join(taken)} is used by another app. "
-                                  "Right-click the widget → Hotkeys… to pick other letters.")
+            self.tray.showMessage("Dota Rank Tracker", f"{', '.join(taken)} is used by another app. "
+                                  "Right-click the widget → Hotkeys… to choose another shortcut.")
         if self.settings.get("hidden"):
             self.overlay.hide()
         self.update_menu()
@@ -1292,6 +1384,7 @@ class App:
         problem = setup_gsi(token) if os.name == "nt" else None
         try:
             self.feed = GameFeed()
+            self.feed.obs_log = tuple(dict(entry) for entry in self.mmr_log())
             self.feed.message.connect(self.on_game)
             self.feed.start(token)
         except OSError:
@@ -1300,8 +1393,21 @@ class App:
             self.tray.showMessage("Dota Rank Tracker", problem)
 
     def on_game(self, data):
+        game = data.get("map") or {}
+        match = str(game.get("matchid") or "")
+        if match.isdecimal() and match != "0" and (data.get("player") or {}).get("team_name") in ("radiant", "dire"):
+            if match != self.current_match and match not in self.watcher.matches:
+                if self.current_match is not None:
+                    self.after_timer.stop()
+                self.current_match = match
+                self.match_ranked = None
+                self.last_game = None
+                self.passive_capture = False
+            ranked = ranked_lobby(game.get("lobby_type"))
+            if match == self.current_match and ranked is not None:
+                self.match_ranked = ranked
         event = self.watcher.feed(data)
-        if not event:
+        if not event or self.current_match != match:
             return
         kind, hero = event
         note(f"game {kind} ({hero}), widget {'shown' if self.overlay.isVisible() else 'hidden'}")
@@ -1311,7 +1417,7 @@ class App:
                 self.auto_hidden = True
         else:
             self.last_game = {"hero": hero, "t": int(time.time() * 1000)}
-            QTimer.singleShot(AFTER_GAME_S * 1000, self.after_game)
+            QTimer.singleShot(AFTER_GAME_S * 1000, lambda: self.current_match == match and self.after_game())
 
     def after_game(self):
         """A few seconds after the Ancient falls: widget back (always: Ctrl+ability keys in a match
@@ -1325,12 +1431,34 @@ class App:
             self.settings["hidden"] = False
             save_settings(self.settings)
         note(f"after game: widget {'shown' if self.overlay.isVisible() else 'hidden'}")
-        if self.settings.get("auto_after_game", True):
+        if self.settings.get("ranked_only", True) or self.settings.get("auto_after_game", True):
+            self.next_lookup = 0
             self.after_until = time.time() + 20 * 60  # the post-game screen can stay up a while
             self.after_timer.start(2000)
             self.try_after_game()
 
     def try_after_game(self):
+        if self.settings.get("ranked_only", True):
+            if time.time() > self.after_until or not self.current_match:
+                return self.after_timer.stop()
+            if self.rank_check and not self.rank_check.is_alive():
+                match, result = self.rank_result
+                if match == self.current_match and self.match_ranked is None:
+                    self.match_ranked = result
+                self.rank_check = None
+            if self.match_ranked is None:
+                if not self.rank_check and time.time() >= self.next_lookup:
+                    match = self.current_match
+                    def lookup():
+                        self.rank_result = (match, lookup_ranked(match))
+                    self.next_lookup = time.time() + 30
+                    self.rank_check = threading.Thread(target=lookup, daemon=True)
+                    self.rank_check.start()
+                return
+            if not self.match_ranked:
+                self.last_game = None
+                return self.after_timer.stop()
+            self.passive_capture = True
         if not self.settings.get("auto_after_game", True):
             return self.after_timer.stop()
         clicks, log = self.settings.get("history_clicks"), self.mmr_log()
@@ -1341,6 +1469,12 @@ class App:
             self.after_timer.stop()
             note("going to History")
             self.go_history(clicks, CLICK_GAP)
+
+    def set_ranked(self, on):
+        self.settings["ranked_only"] = on
+        if on and self.match_ranked is not True:
+            self.passive_capture = False
+        save_settings(self.settings)
 
     def set_auto(self, on):
         self.settings["auto_after_game"] = on
@@ -1364,28 +1498,36 @@ class App:
 
 
     def update_menu(self):
-        keys = hotkey_letters(self.settings)
-        self.toggle_act.setText(f"{'Hide' if self.overlay.isVisible() else 'Show'} widget\tCtrl+Shift+{keys['hide']}")
-        self.capture_act.setText(f"Capture MMR\tCtrl+Shift+{keys['capture']}")
-        self.go_act.setText(f"Go to History + capture\tCtrl+Shift+{keys['history']}")
+        keys = {name: binding["label"] for name, binding in hotkeys(self.settings).items()}
+        self.overlay.setToolTip(f"Click: history · Drag: move · Capture: {keys['capture']} · Go to History: {keys['history']} · Hide: {keys['hide']}")
+        self.toggle_act.setText(f"{'Hide' if self.overlay.isVisible() else 'Show'} widget\t{keys['hide']}")
+        self.capture_act.setText(f"Capture MMR\t{keys['capture']}")
+        self.go_act.setText(f"Go to History + capture\t{keys['history']}")
         self.session_act.setText("End session" if self.session_start() else "Start session")
         self.auto_act.setChecked(self.settings.get("auto_after_game", True))
         if getattr(sys, "frozen", False):
             self.autostart_act.setChecked(starts_with_windows())
 
     def register_hotkeys(self, keys):
-        """(Re)claim Ctrl+Shift+<letter> for each action; returns the letters another app holds."""
+        """Register each shortcut and return labels for unavailable combinations."""
         if os.name != "nt":
             return []
         hwnd, taken = int(self.overlay.winId()), []
-        for hid, (name, _, _) in HOTKEYS.items():
+        for hid in HOTKEYS:
             U.UnregisterHotKey(hwnd, hid)
-            if not U.RegisterHotKey(hwnd, hid, 0x0002 | 0x0004 | 0x4000, ord(keys[name].upper())):
-                taken.append(keys[name].upper())
+        for hid, (name, _, _) in HOTKEYS.items():
+            if not U.RegisterHotKey(hwnd, hid, 0x4000 | keys[name]["mods"], keys[name]["vk"]):
+                taken.append(keys[name]["label"])
         return taken
 
     def edit_hotkeys(self):
-        HotkeyDialog(self).exec()
+        if os.name == "nt":
+            for hid in HOTKEYS:
+                U.UnregisterHotKey(int(self.overlay.winId()), hid)
+        try:
+            HotkeyDialog(self).exec()
+        finally:
+            self.register_hotkeys(hotkeys(self.settings))
 
     def icon(self):
         return QIcon(self.medal) if self.medal else app_icon()
@@ -1413,6 +1555,8 @@ class App:
 
     def set_log(self, log):
         self.settings["mmr"] = sorted(log, key=lambda e: e["t"])
+        if hasattr(self, "feed"):
+            self.feed.obs_log = tuple(dict(entry) for entry in self.mmr_log())
         self._changed()
 
     def save_mmr(self, value):
@@ -1421,11 +1565,14 @@ class App:
         if game and game["hero"] and (len(log) < 2 or log[-2]["t"] < game["t"]):  # ended since the last capture
             log[-1] = dict(log[-1], hero=game["hero"])
         self.set_log(log)
+        self.passive_capture = False
 
     def auto_read(self):
         """While Dota is in front, OCR the MMR box once it holds still (a menu page, not the moving
         game world). Successful reads are cached; failures retry after a cooldown."""
         area = self.settings.get("mmr_area")
+        if self.settings.get("ranked_only", True) and not self.passive_capture:
+            return
         if (not area or not self.mmr_log() or self.reading or self.asking
                 or time.monotonic() < self.read_retry_at or not dota_in_front()):
             return
@@ -1453,6 +1600,8 @@ class App:
     def on_read(self, value, medal_img, mode):
         if mode == "auto":
             self.reading = False
+            if self.settings.get("ranked_only", True) and not self.passive_capture:
+                return
         manual = mode == "manual"
         log = self.mmr_log()
         good = believable(log, value, manual)
@@ -1582,7 +1731,7 @@ class App:
         self.overlay.note = ("recording clicks", WIN)
         self.overlay.update()
         self.tray.showMessage("Recording your way to History", "In Dota, click the Dota logo (top left), then your "
-                              "profile, then History. Then press Ctrl+Shift+D to save.")
+                              f"profile, then History. Then press {hotkeys(self.settings)['history']['label']} to save.")
 
     def record_click(self):
         down = bool(U.GetAsyncKeyState(0x01) & 0x8000)  # left mouse button
@@ -1631,6 +1780,46 @@ class App:
         dark_title_bar(int(self.history.winId()))
         self.history.raise_()
         self.history.activateWindow()
+
+    def check_updates(self, requested=False):
+        failure = DATA_DIR / "updates" / "last-error.txt"
+        if failure.exists():
+            if not requested:
+                return
+            failure.unlink(missing_ok=True)
+        self.update_requested |= requested
+        if self.update_busy or self.update_ready:
+            return
+        self.update_busy = True
+        self.update_act.setText("Checking for updates…")
+        self.updates.check(VERSION, DATA_DIR / "updates")
+
+    def update_checked(self, result, error):
+        self.update_busy = False
+        self.update_act.setText("Check for updates…")
+        if error:
+            note(f"Update check failed: {error}")
+        if result:
+            self.update_ready = result
+            self.update_act.setText("Update downloaded")
+            self.install_when_idle()
+        elif self.update_requested:
+            self.tray.showMessage("Dota Rank Tracker", error or f"Version {VERSION} is up to date.")
+        self.update_requested = False
+
+    def install_when_idle(self):
+        if dota_in_front() or self.recording is not None or self.asking or self.after_timer.isActive():
+            QTimer.singleShot(15000, self.install_when_idle)
+            return
+        package, setup = self.update_ready
+        try:
+            apply_update(package, setup, DATA_DIR / "updates")
+        except OSError as error:
+            self.update_ready = None
+            self.update_act.setText("Check for updates…")
+            self.tray.showMessage("Update failed", str(error))
+            return
+        self.quit()
 
     def quit(self):
         self.tray.hide()

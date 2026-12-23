@@ -31,20 +31,17 @@ assert period_start(1, now) == period_start(0, now) and period_start(None, now) 
 assert summary(log, period_start(None, now)) == summary(log, 0)
 # a period the log doesn't reach back to shows "—" (not a number that's really a shorter period),
 # and so does one with no games in it
-from rank_overlay import covers, period_box  # noqa: E402
+from rank_overlay import period_box  # noqa: E402
 D = 86_400_000
 six = [{"t": now - 6 * D + 3_600_000, "mmr": 5400}, {"t": now - 2 * D, "mmr": 5430}, {"t": now - 3_600_000, "mmr": 5405}]
-# only periods the log covers can be picked; Today and All always can
-assert [covers(six, d, now) for d in (0, 3, 7, 30, None)] == [True, True, False, False, True]
-assert covers([], 0, now) and covers([], None, now) and not covers([], 7, now)
-assert period_box(six, 30, now) == ("empty", "—", "6 days so far")
-assert period_box(six, 7, now) == ("empty", "—", "6 days so far")
+assert period_box(six, 30, now) == period_box(six, None, now)
+assert period_box(six, 7, now) == period_box(six, None, now)
 assert period_box(six, 3, now) == ("up", "+5", "1–1 · 50% wins · 2 games")
 assert period_box(six, None, now) == ("up", "+5", "1–1 · 50% wins · 2 games")
 assert period_box(six, 0, now) == ("down", "-25", "0–1 · 0% wins · 1 game")
 assert period_box(six[:2], 0, now) == ("empty", "—", "no games")
-assert period_box([], 7, now) == ("empty", "—", "no data") and period_box([], None, now) == ("empty", "—", "no games")
-assert period_box([{"t": now - 3_600_000, "mmr": 1}], 7, now)[2] == "1 day so far"
+assert period_box([], 7, now) == ("empty", "—", "no games") and period_box([], None, now) == ("empty", "—", "no games")
+assert period_box([{"t": now - 3_600_000, "mmr": 1}], 7, now)[2] == "no games"
 
 # Daily totals use the game's capture time, not the baseline or calendar midnight.
 daily_log = [{"t": at(5, 5, 59), "mmr": 5400}, {"t": at(5, 6), "mmr": 5425},
@@ -137,6 +134,8 @@ def capture_app(entries):
     """Use real app callbacks without opening an overlay, writing settings or touching Dota."""
     app = object.__new__(ro.App)
     app.settings = {"mmr": entries, "mmr_area": [0, 0, 100, 30]}
+    app.settings["ranked_only"] = False
+    app.current_match = None
     app.qt, app.overlay, app.tray, app.reader = Mock(), Mock(), Mock(), Mock()
     app.overlay.winId.return_value = 123
     app.asking = app.reading = False
@@ -238,8 +237,9 @@ with patch.object(ro.QTimer, "singleShot") as delayed, patch.object(ro.time, "ti
     app.overlay.hide.assert_called_once()
     app.on_game(msg("POST_GAME", "dire"))
     app.on_game(msg("POST_GAME", "dire"))
-    delayed.assert_called_once_with(10_000, app.after_game)
-    app.after_game()
+    delayed.assert_called_once()
+    assert delayed.call_args.args[0] == 10_000
+    delayed.call_args.args[1]()
     app.after_timer.start.assert_called_once_with(2000)
     app.overlay.show.assert_called_once()
     assert not app.settings["hidden"]
@@ -285,11 +285,11 @@ with patch.object(ro, "QTimer") as timers, patch.object(ro.threading, "Thread") 
     app.set_medal.assert_not_called()
     app.save_mmr.assert_not_called()
 
-# hotkeys: one letter or digit each, all different
-assert ro.hotkey_letters({}) == {"hide": "R", "capture": "E", "history": "D"}
-assert ro.hotkey_letters({"keys": {"history": "A"}})["history"] == "A"
-assert ro.hotkey_problem({"hide": "R", "capture": "E", "history": "A"}) is None
-assert ro.hotkey_problem({"hide": "R", "capture": "R", "history": "A"}) and ro.hotkey_problem({"hide": "", "capture": "E", "history": "A"})
+# Existing letter settings and new modifier combinations.
+keys = ro.hotkeys({"keys": {"history": "A", "capture": {"mods": 1, "vk": 119, "label": "Alt+F8"}}})
+assert keys["history"] == {"mods": 6, "vk": 65, "label": "Ctrl+Shift+A"}
+assert keys["capture"]["vk"] == 119 and not ro.hotkey_problem(keys)
+assert ro.hotkey_problem(dict(keys, hide=keys["capture"]))
 
 # daily backups: one copy a day, the last 7 kept
 import tempfile  # noqa: E402
@@ -323,6 +323,11 @@ with tempfile.TemporaryDirectory() as tmpdir:
 # Verify the actual History tables, including period changes and edited/deleted captures, offscreen.
 with patch.dict(ro.os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
     qt = ro.QApplication.instance() or ro.QApplication([])
+from PySide6.QtGui import QKeyEvent
+field = ro.ShortcutField(keys["capture"])
+event = QKeyEvent(ro.QEvent.KeyPress, ro.Qt.Key_F9, ro.Qt.AltModifier, 0, 0x78, 0)
+qt.sendEvent(field, event)
+assert field.binding["vk"] == 0x78 and field.binding["mods"] == 1 and "F9" in field.text()
 qt.setStyleSheet(ro.STYLE)
 app = capture_app(daily_log)
 app.medal = None
@@ -394,3 +399,39 @@ with patch.object(ro, "save_settings") as persist, patch.object(ro, "grab"):
     assert app.settings["auto_after_game"] is True and persist.call_count == 2
 app.overlay.close()
 print("ok")
+
+# Only confirmed ranked matches release automatic history navigation.
+for lobby, expected in ((7, True), (12, False), (0, False), (None, False)):
+    app = capture_app([{"t": 0, "mmr": 4000}])
+    app.settings.update(ranked_only=True, history_clicks=[[10, 10]])
+    app.recording, app.rank_check = None, None
+    app.after_until = app.next_lookup = float("inf")
+    app.current_match, app.match_ranked = "123", ro.ranked_lobby(lobby)
+    app.last_game, app.after_timer = {"t": 100}, Mock()
+    app.go_history, app.in_menus = Mock(), Mock(return_value=True)
+    with patch.object(ro, "START_SPOT") as spot, patch.object(ro, "note"):
+        spot.exists.return_value = True
+        app.try_after_game()
+        assert app.go_history.called == expected
+
+# OBS uses only local captures; midnight-adjacent games follow the desktop's 6 am boundary.
+obs_log = [{"t": at(6, 8), "mmr": 3000}, {"t": at(7, 5), "mmr": 3025},
+           {"t": at(7, 6), "mmr": 3000, "hero": "npc_dota_hero_sniper"}]
+page = ro.obs_page(obs_log, at(7, 7))
+assert 'Today<b class="win">0 W</b><b class="loss">1 L</b>' in page
+assert 'All time<b class="win">1 W</b><b class="loss">1 L</b>' in page
+assert "Sniper" in page and "-25" in page and "No games yet" in ro.obs_page([], at(7, 7))
+
+import tracker_update as updater
+name = updater.PORTABLE
+url = f"https://github.com/{updater.REPOSITORY}/releases/download/v1.0.0/{name}"
+asset = dict(name=name, state="uploaded", browser_download_url=url, size=20, digest="sha256:" + "a" * 64)
+release = dict(tag_name="v1.0.0", assets=[asset])
+assert updater.release_asset(release, name) == (url, 20, "a" * 64)
+for invalid in (dict(asset, digest=None), dict(asset, browser_download_url="https://example.com/file.exe")):
+    try:
+        updater.release_asset(dict(release, assets=[invalid]), name)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid release metadata accepted")

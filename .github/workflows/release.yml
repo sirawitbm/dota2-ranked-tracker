@@ -28,6 +28,14 @@ jobs:
         shell: pwsh
         run: .\build.ps1
 
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DTrackerVersion=$version" packaging\tracker.iss
+
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/DotaRankTracker.exe
+          files: |
+            dist/DotaRankTracker.exe
+            dist/DotaRankTrackerSetup.exe

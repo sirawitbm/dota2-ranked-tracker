@@ -2,7 +2,7 @@
 # Same as a plain --onefile build, minus Qt/Python parts the app never uses (~20 MB).
 a = Analysis(
     ["rank_overlay.py"],
-    datas=[("models/PP-OCRv6_rec_tiny.onnx", "models")],
+    datas=[("packaging/apply-update.ps1", "."), ("models/PP-OCRv6_rec_tiny.onnx", "models")],
     excludes=["rapidocr", "cv2", "PIL", "winrt"],
 )
 
